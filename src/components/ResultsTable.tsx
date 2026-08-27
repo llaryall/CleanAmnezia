@@ -4,8 +4,8 @@ interface ScanResult {
   ip: string
   port: number
   latency: number
-  packetLoss: number
-  status: 'candidate' | 'unreachable'
+  colo: string
+  status: 'healthy' | 'slow' | 'dead'
 }
 
 interface Props {
@@ -23,9 +23,11 @@ export default function ResultsTable({ results, selectedIP, onSelectIP, scanning
     return <div className="text-center py-8 text-gray-500 text-sm scanning">Scanning WARP ports...</div>
   }
 
+  const live = results.filter(r => r.status !== 'dead')
+
   return (
     <div className="space-y-2 max-h-[400px] overflow-y-auto pr-1">
-      {results.map((r) => (
+      {live.map((r) => (
         <div
           key={`${r.ip}:${r.port}`}
           onClick={() => onSelectIP(`${r.ip}:${r.port}`)}
@@ -36,18 +38,26 @@ export default function ResultsTable({ results, selectedIP, onSelectIP, scanning
           }`}
         >
           <div className="flex items-center gap-3">
-            <span className="w-2 h-2 rounded-full bg-green-500" />
+            <span className={`w-2 h-2 rounded-full ${r.status === 'healthy' ? 'bg-green-500' : 'bg-yellow-500'}`} />
             <span className="text-sm font-mono">{r.ip}:{r.port}</span>
           </div>
           <div className="flex items-center gap-4 text-xs">
             <span className={r.latency < 200 ? 'text-green-400' : r.latency < 500 ? 'text-yellow-400' : 'text-orange-400'}>
               {r.latency}ms
             </span>
-            <span className={r.packetLoss === 0 ? 'text-green-400' : 'text-red-400'}>
-              {r.packetLoss}% loss
-            </span>
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30">
-              CANDIDATE
+            {r.colo && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30">
+                {r.colo}
+              </span>
+            )}
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                r.status === 'healthy'
+                  ? 'bg-green-500/20 text-green-400 border-green-500/30'
+                  : 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30'
+              }`}
+            >
+              {r.status === 'healthy' ? 'HEALTHY' : 'SLOW'}
             </span>
             {selectedIP === `${r.ip}:${r.port}` && (
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-cyan-400">

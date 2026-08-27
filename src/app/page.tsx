@@ -11,8 +11,8 @@ interface ScanResult {
   ip: string
   port: number
   latency: number
-  packetLoss: number
-  status: 'candidate' | 'unreachable'
+  colo: string
+  status: 'healthy' | 'slow' | 'dead'
 }
 
 export default function Home() {
@@ -66,10 +66,10 @@ export default function Home() {
           if (eventType === 'progress') {
             setProgress({ tested: data.tested, foundClean: data.foundClean })
             setTestingIPs(prev => [data.result.ip, ...prev.filter(ip => ip !== data.result.ip)].slice(0, 5))
-            if (data.result.status === 'candidate') {
+            if (data.result.status !== 'dead') {
               setResults(prev => {
                 if (prev.some(r => r.ip === data.result.ip && r.port === data.result.port)) return prev
-                return [...prev, data.result]
+                return [...prev, data.result].sort((a, b) => a.latency - b.latency)
               })
             }
           } else if (eventType === 'done') {

@@ -92,10 +92,39 @@ function parseWGConfig(text: string): WARPConfig {
   return config
 }
 
+// Randomize AmneziaWG obfuscation params per config generation.
+// Constraints follow the AWG docs: Jc 3..10, Jmin/Jmax within packet size
+// bounds, S1/S2 in 15..150 with S1+56 != S2, H1..H4 unique and != 5..8.
+function randomAwgParams(): Record<string, number> {
+  const rand = (min: number, max: number) => min + Math.floor(Math.random() * (max - min + 1))
+
+  const jc = rand(3, 10)
+  const jmin = rand(1, 30)
+  const jmax = Math.max(jmin + rand(20, 50), jmin + 1)
+
+  let s1 = rand(15, 150)
+  let s2 = rand(15, 150)
+  while (s1 + 56 === s2) {
+    s2 = rand(15, 150)
+  }
+
+  // H values must be unique and outside the reserved 5..8 range
+  const hSet = new Set<number>()
+  while (hSet.size < 4) {
+    const h = rand(9, 999999999)
+    if (h >= 5 && h <= 8) continue
+    hSet.add(h)
+  }
+  const [h1, h2, h3, h4] = Array.from(hSet)
+
+  return { jc, jmin, jmax, s1, s2, h1, h2, h3, h4 }
+}
+
 function generateAmneziaWGConfig(
   warpConfig: WARPConfig,
   endpoint: string
 ): string {
+  const p = randomAwgParams()
   return [
     '# Generated AmneziaWG Config',
     '[Interface]',
@@ -104,15 +133,15 @@ function generateAmneziaWGConfig(
     `DNS = ${warpConfig.dns}`,
     `MTU = ${warpConfig.mtu}`,
     '',
-    'Jc = 3',
-    'Jmin = 1',
-    'Jmax = 3',
-    'S1 = 0',
-    'S2 = 0',
-    'H1 = 1',
-    'H2 = 2',
-    'H3 = 3',
-    'H4 = 4',
+    `Jc = ${p.jc}`,
+    `Jmin = ${p.jmin}`,
+    `Jmax = ${p.jmax}`,
+    `S1 = ${p.s1}`,
+    `S2 = ${p.s2}`,
+    `H1 = ${p.h1}`,
+    `H2 = ${p.h2}`,
+    `H3 = ${p.h3}`,
+    `H4 = ${p.h4}`,
     '',
     '[Peer]',
     `PublicKey = ${warpConfig.publicKey}`,

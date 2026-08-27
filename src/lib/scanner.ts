@@ -1,102 +1,180 @@
+import * as tls from 'tls'
 import * as net from 'net'
-import * as dgram from 'dgram'
-import { fetchCloudflareRanges, generateRandomIPs } from './cloudflare-ranges'
+import { getWarpRanges, generateRandomIPs } from './cloudflare-ranges'
 
 export interface ScanResult {
   ip: string
   port: number
+  /** Round-trip time in ms measured via TLS handshake + HTTP trace */
   latency: number
+  /** Cloudflare datacenter code from /cdn-cgi/trace */
   colo: string
   status: 'healthy' | 'slow' | 'dead'
 }
 
-// Known WARP / WireGuard-compatible ports.
-// 2408 is the main Cloudflare WARP WireGuard port.
-// 500 / 4500 are often usable in restrictive networks.
-const WARP_WG_PORTS = [2408, 500, 4500]
+// Official WARP WireGuard port list (from WARP registration config),
+// plus the classic defaults. In restrictive networks 2408 is often blocked
+// while the high/random ports still pass.
+const DEFAULT_WARP_PORTS = [2408, 500, 4500]
+const OFFICIAL_WARP_PORTS = [
+  854, 859, 864, 878, 880, 890, 891, 894, 903, 908, 928, 934, 939, 942, 943,
+  945, 946, 955, 968, 987, 988, 1002, 1010, 1014, 1018, 1070, 1074, 1180,
+  1387, 1843, 2371, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233, 5279,
+  5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
+]
 
-function probeUDP(ip: string, port: number, timeout: number): Promise<number> {
+export const ALL_WARP_PORTS = [...DEFAULT_WARP_PORTS, ...OFFICIAL_WARP_PORTS]
+
+const TRACE_SNI = 'speed.cloudflare.com'
+const TRACE_TIMEOUT = 4000
+
+/**
+ * Measure REAL reachability + latency of a Cloudflare edge IP:
+ * 1. TCP connect to :443            -> base RTT
+ * 2. TLS handshake with valid SNI   -> confirms the IP speaks real TLS
+ * 3. GET /cdn-cgi/trace             -> confirms it's actually Cloudflare, gives colo
+ *
+ * This is an honest signal: an IP either completes a full TLS+HTTP round trip
+ * or it doesn't. (Raw UDP/WireGuard handshake validity can't be tested without
+ * real registered keys — CF silently drops invalid handshake initiations.)
+ */
+function probeIP(ip: string): Promise<{ ok: boolean; latency: number; colo: string }> {
   return new Promise(resolve => {
-    const start = Date.now()
-    const socket = dgram.createSocket('udp4')
+    const t0 = Date.now()
+    const socket = tls.connect(
+      { host: ip, port: 443, servername: TRACE_SNI, rejectUnauthorized: true },
+      () => {
+        socket.write(
+          `GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${TRACE_SNI}\r\nUser-Agent: CleanAmnezia/1.0\r\nConnection: close\r\n\r\n`,
+        )
+        let body = ''
+        socket.on('data', (d: Buffer) => { body += d.toString() })
+        socket.on('close', () => {
+          const m = body.match(/colo=(\S+)/)
+          resolve({ ok: Boolean(m), latency: Date.now() - t0, colo: m ? m[1] : '' })
+        })
+      },
+    )
+    socket.setTimeout(TRACE_TIMEOUT, () => {
+      socket.destroy()
+      resolve({ ok: false, latency: 0, colo: '' })
+    })
+    socket.once('error', () => {
+      socket.destroy()
+      resolve({ ok: false, latency: 0, colo: '' })
+    })
+  })
+}
 
-    let finished = false
-
-    const done = (ms: number) => {
-      if (finished) return
-      finished = true
-      socket.close()
+/**
+ * Cheap TCP-connect pre-check so we don't burn full TLS handshakes on
+ * obviously dead IPs. Also gives us a lower-bound RTT.
+ */
+function tcpPing(ip: string, port = 443, timeout = 2000): Promise<number> {
+  return new Promise(resolve => {
+    const s = new net.Socket()
+    const t0 = Date.now()
+    let done = false
+    const fin = (ms: number) => {
+      if (done) return
+      done = true
+      s.destroy()
       resolve(ms)
     }
-
-    socket.on('error', () => done(0))
-
-    // Small WireGuard-like initiation payload.
-    const payload = Buffer.from([
-      0x01, 0x00, 0x00, 0x00,
-      0x00, 0x00, 0x00, 0x00,
-    ])
-
-    socket.send(payload, port, ip, err => {
-      if (err) {
-        done(0)
-        return
-      }
-
-      // UDP has no connect state.
-      // If socket stays alive without ICMP rejection,
-      // we treat it as potentially usable.
-      setTimeout(() => done(Date.now() - start), 300)
-    })
-
-    setTimeout(() => done(0), timeout)
+    s.setTimeout(timeout)
+    s.once('connect', () => fin(Date.now() - t0))
+    s.once('timeout', () => fin(0))
+    s.once('error', () => fin(0))
+    s.connect(port, ip)
   })
+}
+
+interface Job {
+  ip: string
+}
+
+/** Run async jobs through a bounded worker pool. */
+async function pool<T>(items: Job[], limit: number, fn: (job: Job) => Promise<T>): Promise<T[]> {
+  const out: T[] = []
+  let idx = 0
+  const nextIndex = (): number | null => (idx < items.length ? idx++ : null)
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = nextIndex()
+      if (i === null) break
+      out[i] = await fn(items[i])
+    }
+  })
+  await Promise.all(workers)
+  return out
 }
 
 export async function scanIPs(
   targetClean: number,
   concurrency: number,
+  ports: number[],
   onProgress: (result: ScanResult, tested: number, foundClean: number) => void,
 ): Promise<ScanResult[]> {
-  const ranges = await fetchCloudflareRanges()
+  const ranges = await Promise.resolve(getWarpRanges())
   const results: ScanResult[] = []
   const allTested = new Set<string>()
   let tested = 0
-  const timeout = 3000
   const maxRounds = 30
+  const wgPorts = ports.length > 0 ? ports : DEFAULT_WARP_PORTS
 
   for (let round = 0; round < maxRounds && results.length < targetClean; round++) {
     const batchSize = Math.min(concurrency * 4, 256)
     const ips = generateRandomIPs(ranges, batchSize).filter(ip => !allTested.has(ip))
     if (ips.length === 0) continue
+    ips.forEach(ip => allTested.add(ip))
 
-    for (const ip of ips) {
-      if (results.length >= targetClean) break
-      allTested.add(ip)
+    await pool(
+      ips.map(ip => ({ ip })),
+      Math.max(concurrency, 1),
+      async ({ ip }) => {
+        if (results.length >= targetClean) return
 
-      // UDP WireGuard/WARP probe
-      const udpResults = await Promise.all(
-        WARP_WG_PORTS.map(port => probeUDP(ip, port, timeout).then(latency => ({ port, latency }))),
-      )
-      const openPorts = udpResults.filter(r => r.latency > 0).sort((a, b) => a.latency - b.latency).slice(0, 3)
-
-      // Only expose endpoints that look usable for WG/WARP transport.
-      for (const { port, latency } of openPorts) {
-        if (results.length >= targetClean) break
+        // Stage 1: cheap TCP pre-filter
+        const tcpMs = await tcpPing(ip)
         tested++
 
-        const r: ScanResult = {
-          ip,
-          port,
-          latency,
-          colo: 'WARP',
-          status: latency < 200 ? 'healthy' : 'slow',
+        if (tcpMs === 0) {
+          onProgress(
+            { ip, port: wgPorts[0], latency: 0, colo: '', status: 'dead' },
+            tested,
+            results.length,
+          )
+          return
         }
 
-        results.push(r)
-        onProgress(r, tested, results.length)
-      }
-    }
+        // Stage 2: full TLS + HTTP trace verification
+        const probe = await probeIP(ip)
+        if (!probe.ok || probe.latency > 1500) {
+          onProgress(
+            { ip, port: wgPorts[0], latency: 0, colo: '', status: 'dead' },
+            tested,
+            results.length,
+          )
+          return
+        }
+
+        const status: ScanResult['status'] = probe.latency < 300 ? 'healthy' : 'slow'
+        // One row per IP per WG port (endpoint candidates)
+        for (const port of wgPorts) {
+          if (results.length >= targetClean) break
+
+          const r: ScanResult = {
+            ip,
+            port,
+            latency: probe.latency,
+            colo: probe.colo,
+            status,
+          }
+          results.push(r)
+          onProgress(r, tested, results.length)
+        }
+      },
+    )
   }
 
   return results.sort((a, b) => a.latency - b.latency)
